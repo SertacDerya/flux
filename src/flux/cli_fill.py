@@ -12,6 +12,7 @@ from transformers import pipeline
 from flux.sampling import denoise, get_noise, get_schedule, prepare_fill, unpack
 from flux.util import configs, load_ae, load_clip, load_flow_model, load_t5, save_image
 
+from .sampling import denoise_rope_drag
 
 @dataclass
 class SamplingOptions:
@@ -284,6 +285,10 @@ def main(
             mask_path=opts.img_mask_path,
         )
 
+        mask_img = Image.open(opts.img_mask_path).convert("L")
+        mask_np  = (torch.from_numpy(np.array(mask_img)).float()/255.0)[None,None]  # [1,1,H,W]
+        mask_img = mask_np.to(torch_device, dtype=torch.bfloat16)
+
         timesteps = get_schedule(opts.num_steps, inp["img"].shape[1], shift=(name != "flux-schnell"))
 
         # offload TEs and AE to CPU, load model to gpu
@@ -293,7 +298,25 @@ def main(
             model = model.to(torch_device)
 
         # denoise initial noise
-        x = denoise(model, **inp, timesteps=timesteps, guidance=opts.guidance)
+        x = denoise_rope_drag(
+            model,
+            img=inp["img"], img_ids=inp["img_ids"],
+            txt=inp["txt"], txt_ids=inp["txt_ids"], vec=inp["vec"],
+            timesteps=timesteps, guidance=opts.guidance,
+            img_cond=inp["img_cond"],                 # your fill conditioning stays
+            H_img=opts.height, W_img=opts.width,     # pixel resolution
+            mask_img=mask_img,
+            handles=[(320, 240)],                    # <-- example: fill with your points
+            targets=[(400, 220)],
+            patch_px=16,
+            drag_settings=DragRoPESettings(          # sensible defaults
+                T0_src=10, T0_dst=12,
+                alpha_src0=0.6, alpha_dst0=1.0,
+                use_push=True, use_pull=True,
+                freq_keep_ratio_low=0.0,  # keep all frequencies at first
+                freq_keep_ratio_high=1.0,
+            ),
+        )
 
         # offload model, load autoencoder to gpu
         if offload:

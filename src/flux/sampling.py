@@ -13,6 +13,7 @@ from .modules.conditioner import HFEmbedder
 from .modules.image_embedders import CannyImageEncoder, DepthImageEncoder, ReduxImageEncoder
 from .util import PREFERED_KONTEXT_RESOLUTIONS
 
+from ...rope_drag import DragRoPE, DragRoPESettings, build_dense_flow_from_drags, build_full_pe_for_flux
 
 def get_noise(
     num_samples: int,
@@ -322,7 +323,6 @@ def denoise(
     img_cond_seq: Tensor | None = None,
     img_cond_seq_ids: Tensor | None = None,
 ):
-    # this is ignored for schnell
     guidance_vec = torch.full((img.shape[0],), guidance, device=img.device, dtype=img.dtype)
     for t_curr, t_prev in zip(timesteps[:-1], timesteps[1:]):
         t_vec = torch.full((img.shape[0],), t_curr, dtype=img.dtype, device=img.device)
@@ -362,3 +362,85 @@ def unpack(x: Tensor, height: int, width: int) -> Tensor:
         ph=2,
         pw=2,
     )
+
+
+@torch.no_grad()
+def denoise_rope_drag(
+    model: Flux,
+    # model input (same as denoise)
+    img: Tensor, img_ids: Tensor, txt: Tensor, txt_ids: Tensor, vec: Tensor,
+    timesteps: list[float],
+    guidance: float = 4.0,
+    # inpainting inputs you already load in prepare_fill
+    img_cond: Tensor | None = None,
+    # RoPE-drag inputs (image space)
+    H_img: int = 512, W_img: int = 768,
+    mask_img: Tensor | None = None,              # [B,1,H_img,W_img] in {0..1}
+    handles: List[Tuple[float,float]] = None,    # list of (x,y) in pixels
+    targets: List[Tuple[float,float]] = None,    # list of (x,y) in pixels
+    # drag settings
+    patch_px: int = 16,      # pixels per token (see note below)
+    drag_settings: DragRoPESettings = DragRoPESettings(),
+):
+    """
+    NOTE on 'patch_px':
+      Your 'img' sequence packs 2x2 per token with overall 8x stride to pixel grid.
+      For Flux-dev fill with ae scale=8 and 2x2 pack, effective pixel-per-token == 16.
+      If you change packing/stride, adjust accordingly.
+    """
+    assert mask_img is not None, "mask_img [B,1,H,W] is required for drag editing"
+    assert handles is not None and targets is not None and len(handles) == len(targets) > 0
+
+    guidance_vec = torch.full((img.shape[0],), guidance, device=img.device, dtype=img.dtype)
+
+    # grid sizes
+    B, L_img, _ = img.shape
+    Ht = int(math.ceil(H_img / 16))  # matches your unpack()/prepare_fill convention
+    Wt = int(math.ceil(W_img / 16))
+
+    # PE helpers
+    rope_drag = DragRoPE(axes_dim=model.params.axes_dim, theta=model.params.theta, patch_px=patch_px)
+
+    # dense flow in pixels (unbatched → batched)
+    flow_uv_img = build_dense_flow_from_drags(
+        H_img, W_img, handles, targets, sigma_px=48.0, device=img.device, dtype=img.dtype
+    )  # [1,2,H,W]
+    flow_uv_img = flow_uv_img.expand(B, -1, -1, -1).contiguous()
+
+    # time loop
+    for i, (t_curr, t_prev) in enumerate(zip(timesteps[:-1], timesteps[1:])):
+        t_vec = torch.full((img.shape[0],), t_curr, dtype=img.dtype, device=img.device)
+
+        # concat fill conditioning (unchanged)
+        img_input = img
+        img_input_ids = img_ids
+        if img_cond is not None:
+            img_input = torch.cat((img, img_cond), dim=-1)
+
+        # ------- Build mask-aware, push–pull warped PE for this step -------
+        pe_override = build_full_pe_for_flux(
+            pe_embedder=model.pe_embedder,
+            txt_ids=txt_ids, img_ids=img_ids,
+            mask_src_img=mask_img,
+            flow_uv_img=flow_uv_img,
+            Ht=Ht, Wt=Wt,
+            patch_px=patch_px,
+            step_idx=i,
+            rope_drag=rope_drag,
+            settings=drag_settings,
+        )
+
+        # forward
+        pred = model(
+            img=img_input, img_ids=img_input_ids,
+            txt=txt, txt_ids=txt_ids,
+            y=vec, timesteps=t_vec,
+            guidance=guidance_vec,
+            pe_override=pe_override,     # <-- the only new thing
+        )
+        if img_input_ids is not None:
+            pred = pred[:, : img.shape[1]]
+
+        img = img + (t_prev - t_curr) * pred
+
+    return img
