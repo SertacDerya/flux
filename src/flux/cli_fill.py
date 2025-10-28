@@ -8,8 +8,9 @@ import torch
 from fire import Fire
 from PIL import Image
 from transformers import pipeline
+import numpy as np
 
-from flux.sampling import denoise, get_noise, get_schedule, prepare_fill, unpack, warp_img_ids_rect_autogrid
+from flux.sampling import denoise, get_noise, get_schedule, prepare_fill, unpack, warp_img_ids_rect_autogrid, build_rope_blend_setup
 from flux.util import configs, load_ae, load_clip, load_flow_model, load_t5, save_image
 
 
@@ -284,11 +285,41 @@ def main(
             mask_path=opts.img_mask_path,
         )
 
-        inp["img_ids"] = warp_img_ids_rect_autogrid(
+        ids_orig, ids_srcpush, alpha_space = build_rope_blend_setup(
             img_ids=inp["img_ids"],
             src_mask_path="assets/docs/cup_base_mask.png",
             dst_mask_path="assets/docs/cup_mask2.png",
         )
+
+        # 2) Time anneal: strong early -> 0 by ~70% of steps
+        def alpha_time(step_idx: int, num_steps: int):
+            # cosine from 1 -> 0; stop blending around 70% to let textures settle
+            p = step_idx / max(1, num_steps)
+            cutoff = 0.7
+            if p >= cutoff: 
+                return 0.0
+            q = p / cutoff  # [0,1)
+            return 0.5 * (1.0 + np.cos(np.pi * q))  # 1→0 smoothly
+
+        # 3) Rope callback that mixes ids per step (only y/x channels)
+        def make_rope_callback(ids_dest, ids_src, alpha_space):
+            # pre-shape for vectorized mixing
+            B, T, C = ids_dest.shape
+            ids_dest_yx = ids_dest[..., 1:3]
+            ids_src_yx  = ids_src[...,  1:3]
+
+            def cb(step_idx: int, num_steps: int, current_img_ids: torch.Tensor):
+                a_t = float(alpha_time(step_idx, num_steps))
+                if a_t <= 0.0:
+                    return ids_dest  # fall back to pure destination ids
+                a = (alpha_space * a_t).to(ids_dest.dtype)  # (1, T, 1)
+                yx = (1 - a) * ids_dest_yx + a * ids_src_yx
+                out = current_img_ids.clone()
+                out[..., 1:3] = yx
+                return out
+            return cb
+        
+        rope_cb = make_rope_callback(ids_orig, ids_srcpush, alpha_space)
 
         timesteps = get_schedule(opts.num_steps, inp["img"].shape[1], shift=(name != "flux-schnell"))
 
@@ -299,7 +330,7 @@ def main(
             model = model.to(torch_device)
 
         # denoise initial noise
-        x = denoise(model, **inp, timesteps=timesteps, guidance=opts.guidance)
+        x = denoise(model, **inp, timesteps=timesteps, guidance=opts.guidance, rope_callback=rope_cb)
 
         # offload model, load autoencoder to gpu
         if offload:

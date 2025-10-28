@@ -22,7 +22,7 @@ def _bbox_from_mask_pixels(mask_path: str):
     top, left = int(ys.min()), int(xs.min())
     bottom, right = int(ys.max()) + 1, int(xs.max()) + 1
     H, W = m.shape
-    return top, left, bottom, right, H, W  # pixel bbox + image size
+    return top, left, bottom, right, H, W
 
 def warp_img_ids_rect_autogrid(
     img_ids: torch.Tensor,
@@ -140,7 +140,78 @@ def warp_img_ids_rect(img_ids: torch.Tensor,
 
     return ids_grid.view(B, T, C)
 
+def _infer_id_grid(img_ids: torch.Tensor):
+    # img_ids: (B, T, 3)
+    yvals = torch.unique(img_ids[0, :, 1]).cpu().numpy()
+    xvals = torch.unique(img_ids[0, :, 2]).cpu().numpy()
+    h_ids, w_ids = len(yvals), len(xvals)
+    assert h_ids * w_ids == img_ids.shape[1]
+    return h_ids, w_ids
 
+def _map_bbox_pixels_to_ids(bbox_px, H, W, h_ids, w_ids):
+    t, l, b, r = bbox_px
+    t_id = int(np.floor(t * h_ids / H))
+    b_id = int(np.ceil (b * h_ids / H))
+    l_id = int(np.floor(l * w_ids / W))
+    r_id = int(np.ceil (r * w_ids / W))
+    t_id = max(0, min(t_id, h_ids))
+    b_id = max(0, min(b_id, h_ids))
+    l_id = max(0, min(l_id, w_ids))
+    r_id = max(0, min(r_id, w_ids))
+    return t_id, l_id, b_id, r_id
+
+def build_rope_blend_setup(img_ids: torch.Tensor,
+                           src_mask_path: str,
+                           dst_mask_path: str):
+    """
+    Returns:
+      ids_orig:     (B, T, 3) original ids
+      ids_srcpush:  (B, T, 3) ids with DEST window y/x copied from SOURCE window (your 'push' mapping)
+      alpha_space:  (1, T, 1) per-token spatial feather in [0,1] (DEST window only)
+                    1 in the inner core, fades to 0 near window edges
+    """
+    ids_orig = img_ids.clone()
+    B, T, C = ids_orig.shape
+    h_ids, w_ids = _infer_id_grid(ids_orig)
+    ids_orig_grid = ids_orig.view(B, h_ids, w_ids, C)
+
+    # read pixel bboxes
+    st, sl, sb, sr, Hs, Ws = _bbox_from_mask_pixels(src_mask_path)
+    dt, dl, db, dr, Hd, Wd = _bbox_from_mask_pixels(dst_mask_path)
+    if (Hs != Hd) or (Ws != Wd):
+        raise ValueError("src/dst masks must have same pixel size.")
+    H, W = Hs, Ws
+
+    # map to id-space
+    st_id, sl_id, sb_id, sr_id = _map_bbox_pixels_to_ids((st, sl, sb, sr), H, W, h_ids, w_ids)
+    dt_id, dl_id, db_id, dr_id = _map_bbox_pixels_to_ids((dt, dl, db, dr), H, W, h_ids, w_ids)
+    h_win = min(sb_id - st_id, db_id - dt_id)
+    w_win = min(sr_id - sl_id, dr_id - dl_id)
+    if h_win <= 0 or w_win <= 0:
+        raise ValueError("Mapped rectangles collapsed after rounding.")
+
+    # build push-only ids (copy source y/x into dest window)
+    ids_srcpush = ids_orig.clone().view(B, h_ids, w_ids, C)
+    for dy in range(h_win):
+        sy = st_id + dy
+        ty = dt_id + dy
+        ids_srcpush[:, ty, dl_id:dl_id + w_win, 1:3] = ids_orig_grid[:, sy, sl_id:sl_id + w_win, 1:3]
+    ids_srcpush = ids_srcpush.view(B, T, C)
+
+    # spatial feather α_space in id-space over DEST window: core=1, edge→0
+    alpha_space = torch.zeros((1, h_ids, w_ids, 1), dtype=ids_orig.dtype, device=ids_orig.device)
+    # choose feather width in tokens
+    feather = max(1, min(h_win, w_win) // 4)  # e.g., 25% of the window
+    for y in range(dt_id, dt_id + h_win):
+        for x in range(dl_id, dl_id + w_win):
+            dy = min(y - dt_id, dt_id + h_win - 1 - y)
+            dx = min(x - dl_id, dl_id + w_win - 1 - x)
+            d_edge = min(dy, dx)  # distance to closest edge in tokens
+            a = min(1.0, max(0.0, float(d_edge) / float(feather)))  # linear ramp
+            alpha_space[0, y, x, 0] = a
+
+    alpha_space = alpha_space.view(1, T, 1)
+    return ids_orig, ids_srcpush, alpha_space
 
 def get_noise(
     num_samples: int,
@@ -435,35 +506,36 @@ def get_schedule(
 
 def denoise(
     model: Flux,
-    # model input
-    img: Tensor,
-    img_ids: Tensor,
-    txt: Tensor,
-    txt_ids: Tensor,
-    vec: Tensor,
-    # sampling parameters
+    img: torch.Tensor,
+    img_ids: torch.Tensor,
+    txt: torch.Tensor,
+    txt_ids: torch.Tensor,
+    vec: torch.Tensor,
     timesteps: list[float],
     guidance: float = 4.0,
-    # extra img tokens (channel-wise)
-    img_cond: Tensor | None = None,
-    # extra img tokens (sequence-wise)
-    img_cond_seq: Tensor | None = None,
-    img_cond_seq_ids: Tensor | None = None,
+    img_cond: torch.Tensor | None = None,
+    img_cond_seq: torch.Tensor | None = None,
+    img_cond_seq_ids: torch.Tensor | None = None,
+    rope_callback=None,  # NEW: callable(step_idx, num_steps, current_img_ids) -> new_img_ids
 ):
-    # this is ignored for schnell
     guidance_vec = torch.full((img.shape[0],), guidance, device=img.device, dtype=img.dtype)
-    for t_curr, t_prev in zip(timesteps[:-1], timesteps[1:]):
+    num = len(timesteps) - 1
+    for step_idx, (t_curr, t_prev) in enumerate(zip(timesteps[:-1], timesteps[1:])):
         t_vec = torch.full((img.shape[0],), t_curr, dtype=img.dtype, device=img.device)
-        img_input = img
+
+        # allow per-step RoPE blending
         img_input_ids = img_ids
+        if rope_callback is not None:
+            img_input_ids = rope_callback(step_idx, num, img_input_ids)
+
+        img_input = img
         if img_cond is not None:
             img_input = torch.cat((img, img_cond), dim=-1)
         if img_cond_seq is not None:
-            assert (
-                img_cond_seq_ids is not None
-            ), "You need to provide either both or neither of the sequence conditioning"
+            assert img_cond_seq_ids is not None
             img_input = torch.cat((img_input, img_cond_seq), dim=1)
             img_input_ids = torch.cat((img_input_ids, img_cond_seq_ids), dim=1)
+
         pred = model(
             img=img_input,
             img_ids=img_input_ids,
@@ -473,12 +545,13 @@ def denoise(
             timesteps=t_vec,
             guidance=guidance_vec,
         )
-        if img_input_ids is not None:
+        if img_cond_seq is not None:
             pred = pred[:, : img.shape[1]]
 
         img = img + (t_prev - t_curr) * pred
 
     return img
+
 
 
 def unpack(x: Tensor, height: int, width: int) -> Tensor:
