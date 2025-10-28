@@ -9,7 +9,7 @@ from fire import Fire
 from PIL import Image
 from transformers import pipeline
 
-from flux.sampling import denoise, get_noise, get_schedule, prepare_fill, unpack
+from flux.sampling import denoise, get_noise, get_schedule, prepare_fill, unpack, warp_img_ids_rect_autogrid
 from flux.util import configs, load_ae, load_clip, load_flow_model, load_t5, save_image
 
 
@@ -282,6 +282,12 @@ def main(
             ae=ae,
             img_cond_path=opts.img_cond_path,
             mask_path=opts.img_mask_path,
+        )
+
+        inp["img_ids"] = warp_img_ids_rect_autogrid(
+            img_ids=inp["img_ids"],
+            src_mask_path="assets/docs/cup_base_mask.png",
+            dst_mask_path="assets/docs/cup_mask2.png",
         )
 
         timesteps = get_schedule(opts.num_steps, inp["img"].shape[1], shift=(name != "flux-schnell"))

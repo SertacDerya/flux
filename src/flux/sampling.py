@@ -13,6 +13,134 @@ from .modules.conditioner import HFEmbedder
 from .modules.image_embedders import CannyImageEncoder, DepthImageEncoder, ReduxImageEncoder
 from .util import PREFERED_KONTEXT_RESOLUTIONS
 
+def _bbox_from_mask_pixels(mask_path: str):
+    m = Image.open(mask_path).convert("L")
+    m = (np.array(m) > 127).astype(np.uint8)
+    ys, xs = np.where(m > 0)
+    if ys.size == 0:
+        raise ValueError(f"Mask {mask_path} is empty.")
+    top, left = int(ys.min()), int(xs.min())
+    bottom, right = int(ys.max()) + 1, int(xs.max()) + 1
+    H, W = m.shape
+    return top, left, bottom, right, H, W  # pixel bbox + image size
+
+def warp_img_ids_rect_autogrid(
+    img_ids: torch.Tensor,
+    src_mask_path: str,
+    dst_mask_path: str,
+) -> torch.Tensor:
+    """
+    Push-only RoPE warp: make DEST tokens 'act like' they are at the SOURCE coords.
+    We infer the RoPE id grid (h_ids, w_ids) from img_ids themselves; no fixed stride.
+    - img_ids: (B, T, 3) as produced by prepare(...).
+    - src_mask_path, dst_mask_path: binary masks with SAME pixel size.
+    """
+    ids = img_ids.clone()
+    B, T, C = ids.shape
+    if B != 1:
+        # Works for B>1 as well; but we infer grid from the first sample.
+        pass
+
+    # (1) infer the id grid from existing ids (unique y/x indices)
+    yvals = torch.unique(ids[0, :, 1]).cpu().numpy()
+    xvals = torch.unique(ids[0, :, 2]).cpu().numpy()
+    h_ids, w_ids = int(len(yvals)), int(len(xvals))
+    assert h_ids * w_ids == T, f"Unexpected id grid: {h_ids}×{w_ids}!={T}"
+
+    ids_grid = ids.view(B, h_ids, w_ids, C)
+
+    # (2) read bboxes and sizes from masks, verify same pixel size
+    st, sl, sb, sr, Hs, Ws = _bbox_from_mask_pixels(src_mask_path)
+    dt, dl, db, dr, Hd, Wd = _bbox_from_mask_pixels(dst_mask_path)
+    if (Hs != Hd) or (Ws != Wd):
+        raise ValueError("src/dst masks must have the same pixel dimensions.")
+    H, W = Hs, Ws
+
+    # (3) map pixel bbox → id-space bbox by proportional scaling
+    def to_id_space(t, l, b, r):
+        # Use floor/ceil so we cover the same pixel region in id space
+        t_id = int(np.floor(t * h_ids / H))
+        b_id = int(np.ceil (b * h_ids / H))
+        l_id = int(np.floor(l * w_ids / W))
+        r_id = int(np.ceil (r * w_ids / W))
+        # clip to valid range
+        t_id = max(0, min(t_id, h_ids))
+        b_id = max(0, min(b_id, h_ids))
+        l_id = max(0, min(l_id, w_ids))
+        r_id = max(0, min(r_id, w_ids))
+        return t_id, l_id, b_id, r_id
+
+    st_id, sl_id, sb_id, sr_id = to_id_space(st, sl, sb, sr)
+    dt_id, dl_id, db_id, dr_id = to_id_space(dt, dl, db, dr)
+
+    # ensure same id-window size (masks are same size, but rounding can differ by 1)
+    h_win = min(sb_id - st_id, db_id - dt_id)
+    w_win = min(sr_id - sl_id, dr_id - dl_id)
+    if h_win <= 0 or w_win <= 0:
+        raise ValueError("One of the mapped rectangles collapsed after rounding.")
+
+    # (4) PUSH-ONLY: copy (y,x) id indices from source-window → destination-window
+    # We keep stream id channel (..,0) unchanged.
+    for dy in range(h_win):
+        sy = st_id + dy
+        ty = dt_id + dy
+        # slice once per row for speed
+        src_yx = ids_grid[:, sy, sl_id:sl_id + w_win, 1:3]  # (..., 2)
+        ids_grid[:, ty, dl_id:dl_id + w_win, 1:3] = src_yx
+
+    return ids_grid.view(B, T, C)
+
+def _bbox_to_rope_ids(top, left, bottom, right, stride=32):
+    # map pixel bbox to RoPE-id bbox at ~32px stride
+    t_id = top // stride
+    l_id = left // stride
+    b_id = math.ceil(bottom / stride)
+    r_id = math.ceil(right / stride)
+    return t_id, l_id, b_id, r_id  # [t_id, b_id), [l_id, r_id)
+
+def warp_img_ids_rect(img_ids: torch.Tensor,
+                      src_mask_path: str,
+                      dst_mask_path: str,
+                      height_px: int,
+                      width_px: int,
+                      stride: int = 32) -> torch.Tensor:
+    """
+    img_ids: (B, T, 3) as produced by prepare(...).
+      channel meanings: [stream_id, y_index, x_index]
+    We rewrite only the y/x RoPE indices for tokens inside the destination rectangle,
+    copying them from the aligned source rectangle (same size).
+    """
+    ids = img_ids.clone()
+    B, T, C = ids.shape
+    # infer grid size of RoPE ids
+    h_ids = math.ceil(height_px / stride)
+    w_ids = math.ceil(width_px  / stride)
+    assert T == h_ids * w_ids, f"RoPE id grid mismatch: expected {h_ids*w_ids}, got {T}"
+
+    ids_grid = ids.view(B, h_ids, w_ids, C)
+
+    # rectangles in pixel coords → RoPE-id coords
+    st, sl, sb, sr = _bbox_from_mask_pixels(src_mask_path)
+    dt, dl, db, dr = _bbox_from_mask_pixels(dst_mask_path)
+    st, sl, sb, sr = _bbox_to_rope_ids(st, sl, sb, sr, stride=stride)
+    dt, dl, db, dr = _bbox_to_rope_ids(dt, dl, db, dr, stride=stride)
+
+    h_win_src, w_win_src = (sb - st), (sr - sl)
+    h_win_dst, w_win_dst = (db - dt), (dr - dl)
+    if h_win_src != h_win_dst or w_win_src != w_win_dst:
+        raise ValueError("Source and destination rectangles must be the same size at RoPE resolution.")
+
+    # push-only: rewrite destination tokens to use source (y,x) indices
+    for dy in range(h_win_dst):
+        for dx in range(w_win_dst):
+            sy, sx = st + dy, sl + dx
+            ty, tx = dt + dy, dl + dx
+            ids_grid[:, ty, tx, 1] = float(sy)  # y-index
+            ids_grid[:, ty, tx, 2] = float(sx)  # x-index
+
+    return ids_grid.view(B, T, C)
+
+
 
 def get_noise(
     num_samples: int,
