@@ -259,7 +259,7 @@ def main(
 
     while opts is not None:
         if opts.seed is None:
-            opts.seed = rng.seed()
+            opts.seed = 42
         print(f"Generating with seed {opts.seed}:\n{opts.prompt}")
         t0 = time.perf_counter()
 
@@ -291,32 +291,46 @@ def main(
             dst_mask_path="assets/docs/cup_mask2.png",
         )
 
-        # 2) Time anneal: strong early -> 0 by ~70% of steps
-        def alpha_time(step_idx: int, num_steps: int):
-            # cosine from 1 -> 0; stop blending around 70% to let textures settle
-            p = step_idx / max(1, num_steps)
-            cutoff = 0.7
-            if p >= cutoff: 
-                return 0.0
-            q = p / cutoff  # [0,1)
-            return 0.5 * (1.0 + np.cos(np.pi * q))  # 1→0 smoothly
+        # precompute valid id grids once (after you build ids_orig)
+        yvals = torch.unique(ids_orig[0, :, 1]).to(ids_orig.device)  # (h_ids,)
+        xvals = torch.unique(ids_orig[0, :, 2]).to(ids_orig.device)  # (w_ids,)
 
         # 3) Rope callback that mixes ids per step (only y/x channels)
         def make_rope_callback(ids_dest, ids_src, alpha_space):
-            # pre-shape for vectorized mixing
-            B, T, C = ids_dest.shape
+            # precompute
             ids_dest_yx = ids_dest[..., 1:3]
             ids_src_yx  = ids_src[...,  1:3]
 
+            def snap_to_valid(yx: torch.Tensor) -> torch.Tensor:
+                B, T, _ = yx.shape
+                y = yx[..., 0].view(B, T, 1)
+                x = yx[..., 1].view(B, T, 1)
+                y_idx = torch.argmin((y - yvals.view(1,1,-1)).abs(), dim=-1)
+                x_idx = torch.argmin((x - xvals.view(1,1,-1)).abs(), dim=-1)
+                y_q = yvals[y_idx]
+                x_q = xvals[x_idx]
+                return torch.stack([y_q, x_q], dim=-1)
+
+            def alpha_time(step_idx: int, num_steps: int, K_frac=0.5, alpha_max=0.7):
+                K = max(1, int(K_frac * num_steps))
+                if step_idx >= K: return 0.0
+                q = step_idx / K
+                return alpha_max * 0.5 * (1.0 + np.cos(np.pi * q))
+
             def cb(step_idx: int, num_steps: int, current_img_ids: torch.Tensor):
-                a_t = float(alpha_time(step_idx, num_steps))
+                a_t = float(alpha_time(step_idx, num_steps, K_frac=0.5, alpha_max=0.7))
                 if a_t <= 0.0:
-                    return ids_dest  # fall back to pure destination ids
-                a = (alpha_space * a_t).to(ids_dest.dtype)  # (1, T, 1)
+                    return ids_dest
+                a = (alpha_space * a_t).to(ids_dest.dtype)  # (1,T,1)
+
+                # blend then SNAP to nearest valid RoPE indices
                 yx = (1 - a) * ids_dest_yx + a * ids_src_yx
+                yx = snap_to_valid(yx)
+
                 out = current_img_ids.clone()
                 out[..., 1:3] = yx
                 return out
+
             return cb
         
         rope_cb = make_rope_callback(ids_orig, ids_srcpush, alpha_space)

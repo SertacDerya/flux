@@ -200,8 +200,9 @@ def build_rope_blend_setup(img_ids: torch.Tensor,
 
     # spatial feather α_space in id-space over DEST window: core=1, edge→0
     alpha_space = torch.zeros((1, h_ids, w_ids, 1), dtype=ids_orig.dtype, device=ids_orig.device)
+    alpha_space = torch.clamp(alpha_space * 1.2, 0.0, 1.0)
     # choose feather width in tokens
-    feather = max(1, min(h_win, w_win) // 4)  # e.g., 25% of the window
+    feather = max(2, min(h_win, w_win)//6)  # e.g., 25% of the window
     for y in range(dt_id, dt_id + h_win):
         for x in range(dl_id, dl_id + w_win):
             dy = min(y - dt_id, dt_id + h_win - 1 - y)
