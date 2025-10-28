@@ -285,55 +285,33 @@ def main(
             mask_path=opts.img_mask_path,
         )
 
+        ids_orig = inp["img_ids"].clone()  # destination ids (normal)
+
+        ids_srcpush = warp_img_ids_rect_autogrid(
+            img_ids=ids_orig,                   # start from original ids
+            src_mask_path="assets/docs/cup_base_mask.png",
+            dst_mask_path="assets/docs/cup_mask3.png",
+        )
+
         ids_orig, ids_srcpush, alpha_space = build_rope_blend_setup(
             img_ids=inp["img_ids"],
             src_mask_path="assets/docs/cup_base_mask.png",
-            dst_mask_path="assets/docs/cup_mask2.png",
+            dst_mask_path="assets/docs/cup_mask3.png",
         )
 
-        # precompute valid id grids once (after you build ids_orig)
-        yvals = torch.unique(ids_orig[0, :, 1]).to(ids_orig.device)  # (h_ids,)
-        xvals = torch.unique(ids_orig[0, :, 2]).to(ids_orig.device)  # (w_ids,)
-
-        # 3) Rope callback that mixes ids per step (only y/x channels)
-        def make_rope_callback(ids_dest, ids_src, alpha_space):
-            # precompute
-            ids_dest_yx = ids_dest[..., 1:3]
-            ids_src_yx  = ids_src[...,  1:3]
-
-            def snap_to_valid(yx: torch.Tensor) -> torch.Tensor:
-                B, T, _ = yx.shape
-                y = yx[..., 0].view(B, T, 1)
-                x = yx[..., 1].view(B, T, 1)
-                y_idx = torch.argmin((y - yvals.view(1,1,-1)).abs(), dim=-1)
-                x_idx = torch.argmin((x - xvals.view(1,1,-1)).abs(), dim=-1)
-                y_q = yvals[y_idx]
-                x_q = xvals[x_idx]
-                return torch.stack([y_q, x_q], dim=-1)
-
-            def alpha_time(step_idx: int, num_steps: int, K_frac=0.5, alpha_max=0.7):
-                K = max(1, int(K_frac * num_steps))
-                if step_idx >= K: return 0.0
-                q = step_idx / K
-                return alpha_max * 0.5 * (1.0 + np.cos(np.pi * q))
-
+        def make_hardswitch_rope_callback(ids_before, ids_after, K_frac=0.5):
+            """
+            ids_before: (B, T, 3)  -> use for first K steps (warped/source-like)
+            ids_after:  (B, T, 3)  -> use for remaining steps (original/destination)
+            K_frac: fraction of total steps to use ids_before; e.g., 0.4~0.6
+            """
             def cb(step_idx: int, num_steps: int, current_img_ids: torch.Tensor):
-                a_t = float(alpha_time(step_idx, num_steps, K_frac=0.5, alpha_max=0.7))
-                if a_t <= 0.0:
-                    return ids_dest
-                a = (alpha_space * a_t).to(ids_dest.dtype)  # (1,T,1)
-
-                # blend then SNAP to nearest valid RoPE indices
-                yx = (1 - a) * ids_dest_yx + a * ids_src_yx
-                yx = snap_to_valid(yx)
-
-                out = current_img_ids.clone()
-                out[..., 1:3] = yx
-                return out
-
+                K = max(1, int(K_frac * num_steps))
+                return ids_before if step_idx < K else ids_after
             return cb
-        
-        rope_cb = make_rope_callback(ids_orig, ids_srcpush, alpha_space)
+
+        rope_cb = make_hardswitch_rope_callback(ids_srcpush, ids_orig, K_frac=0.5)
+
 
         timesteps = get_schedule(opts.num_steps, inp["img"].shape[1], shift=(name != "flux-schnell"))
 
