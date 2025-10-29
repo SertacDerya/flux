@@ -140,13 +140,6 @@ def warp_img_ids_rect(img_ids: torch.Tensor,
 
     return ids_grid.view(B, T, C)
 
-def _infer_id_grid(img_ids: torch.Tensor):
-    # img_ids: (B, T, 3)
-    yvals = torch.unique(img_ids[0, :, 1]).cpu().numpy()
-    xvals = torch.unique(img_ids[0, :, 2]).cpu().numpy()
-    h_ids, w_ids = len(yvals), len(xvals)
-    assert h_ids * w_ids == img_ids.shape[1]
-    return h_ids, w_ids
 
 def _map_bbox_pixels_to_ids(bbox_px, H, W, h_ids, w_ids):
     t, l, b, r = bbox_px
@@ -213,6 +206,97 @@ def build_rope_blend_setup(img_ids: torch.Tensor,
 
     alpha_space = alpha_space.view(1, T, 1)
     return ids_orig, ids_srcpush, alpha_space
+
+
+def _infer_id_grid(img_ids: torch.Tensor):
+    # img_ids: (B, T, 3) with channels [stream_id, y_idx, x_idx]
+    yvals = torch.unique(img_ids[0, :, 1]).cpu().numpy()
+    xvals = torch.unique(img_ids[0, :, 2]).cpu().numpy()
+    h_ids, w_ids = len(yvals), len(xvals)
+    assert h_ids * w_ids == img_ids.shape[1], "Unexpected RoPE id layout"
+    return h_ids, w_ids, yvals, xvals
+
+def _mask_pixels_to_id_mask(mask_path: str, h_ids: int, w_ids: int) -> torch.Tensor:
+    """
+    Returns a boolean id-space mask shaped (h_ids, w_ids).
+    """
+    m = Image.open(mask_path).convert("L")
+    # resize mask to RoPE grid resolution; PIL expects (W,H)
+    m_small = m.resize((w_ids, h_ids), Image.NEAREST)
+    m_arr = (np.array(m_small) > 127).astype(np.uint8)  # threshold
+    return torch.from_numpy(m_arr.astype(np.bool_))  # (h_ids, w_ids)
+
+def _centroid(mask_bool: torch.Tensor):
+    ys, xs = torch.nonzero(mask_bool, as_tuple=True)
+    if ys.numel() == 0:
+        raise ValueError("Mask is empty after id-grid resampling.")
+    return ys.float().mean().item(), xs.float().mean().item()
+
+@torch.no_grad()
+def warp_img_ids_mask_autogrid(
+    img_ids: torch.Tensor,       # (B, T, 3)
+    src_mask_path: str,
+    dst_mask_path: str,
+) -> torch.Tensor:
+    """
+    Arbitrary-shape push-only RoPE warp:
+    - For each DEST token inside dst_mask (in id space), rewrite its (y,x) RoPE indices
+      to come from a corresponding SOURCE token inside src_mask.
+
+    Mapping = centroid-aligned shift with nearest-neighbor fallback.
+    Returns a new (B, T, 3) tensor.
+    """
+    ids = img_ids.clone()
+    B, T, C = ids.shape
+    h_ids, w_ids, yvals, xvals = _infer_id_grid(ids)
+    ids_grid = ids.view(B, h_ids, w_ids, C)
+
+    # build id-space boolean masks
+    dst_idmask = _mask_pixels_to_id_mask(dst_mask_path, h_ids, w_ids).to(ids.device)
+    src_idmask = _mask_pixels_to_id_mask(src_mask_path, h_ids, w_ids).to(ids.device)
+
+    # centroids (in id coords, not pixels)
+    y_dst_c, x_dst_c = _centroid(dst_idmask)
+    y_src_c, x_src_c = _centroid(src_idmask)
+    dy = y_src_c - y_dst_c
+    dx = x_src_c - x_dst_c
+
+    # list of coords
+    dst_ys, dst_xs = torch.nonzero(dst_idmask, as_tuple=True)          # (Nd,)
+    src_ys, src_xs = torch.nonzero(src_idmask, as_tuple=True)          # (Ns,)
+    if src_ys.numel() == 0:
+        raise ValueError("Source mask empty in id-space.")
+    src_coords = torch.stack([src_ys, src_xs], dim=-1).float()         # (Ns, 2)
+
+    # initial centroid-shift targets for every dest token
+    tgt_y = torch.clamp((dst_ys.float() + dy).round(), 0, h_ids - 1)
+    tgt_x = torch.clamp((dst_xs.float() + dx).round(), 0, w_ids - 1)
+    tgt_y = tgt_y.long()
+    tgt_x = tgt_x.long()
+
+    # which of these land inside the source mask?
+    ok = src_idmask[tgt_y, tgt_x]                                     # (Nd,) bool
+
+    # fallback set: nearest source token by Euclidean distance
+    need = (~ok).nonzero(as_tuple=False).flatten()                    # indices into (Nd,)
+    if need.numel() > 0:
+        # gather fallback dest coords
+        fb_dst = torch.stack([dst_ys[need].float(), dst_xs[need].float()], dim=-1)  # (Nf, 2)
+        # compute nearest source for each fallback (vectorized)
+        # fb_dst: (Nf, 2) -> (Nf, Ns) distances
+        d2 = torch.cdist(fb_dst.unsqueeze(0), src_coords.unsqueeze(0), p=2.0).squeeze(0)  # (Nf, Ns)
+        nn_idx = torch.argmin(d2, dim=1)                                                 # (Nf,)
+        nn_coords = src_coords[nn_idx].long()                                            # (Nf, 2)
+        tgt_y[need] = nn_coords[:, 0]
+        tgt_x[need] = nn_coords[:, 1]
+
+    # write remapped (y,x) into DEST tokens
+    # broadcast over batch
+    for b in range(B):
+        ids_grid[b, dst_ys, dst_xs, 1] = torch.tensor(yvals, device=ids.device)[tgt_y]
+        ids_grid[b, dst_ys, dst_xs, 2] = torch.tensor(xvals, device=ids.device)[tgt_x]
+
+    return ids_grid.view(B, T, C)
 
 def get_noise(
     num_samples: int,

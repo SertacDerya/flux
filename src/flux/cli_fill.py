@@ -10,7 +10,7 @@ from PIL import Image
 from transformers import pipeline
 import numpy as np
 
-from flux.sampling import denoise, get_noise, get_schedule, prepare_fill, unpack, warp_img_ids_rect_autogrid, build_rope_blend_setup
+from flux.sampling import denoise, get_noise, get_schedule, prepare_fill, unpack, warp_img_ids_rect_autogrid, build_rope_blend_setup,warp_img_ids_mask_autogrid
 from flux.util import configs, load_ae, load_clip, load_flow_model, load_t5, save_image
 
 
@@ -285,33 +285,18 @@ def main(
             mask_path=opts.img_mask_path,
         )
 
-        ids_orig = inp["img_ids"].clone()  # destination ids (normal)
-
-        ids_srcpush = warp_img_ids_rect_autogrid(
-            img_ids=ids_orig,                   # start from original ids
-            src_mask_path="assets/docs/cup_base_mask.png",
-            dst_mask_path="assets/docs/cup_mask3.png",
-        )
-
-        ids_orig, ids_srcpush, alpha_space = build_rope_blend_setup(
-            img_ids=inp["img_ids"],
-            src_mask_path="assets/docs/cup_base_mask.png",
-            dst_mask_path="assets/docs/cup_mask3.png",
-        )
+        ids_orig = inp["img_ids"].clone()  # destination-normal
+        src_mask_path="assets/docs/table_objects_source.jpeg"
+        dst_mask_path="assets/docs/table_objects_dest.jpeg"
+        ids_srcpush = warp_img_ids_mask_autogrid(ids_orig, src_mask_path, dst_mask_path)
 
         def make_hardswitch_rope_callback(ids_before, ids_after, K_frac=0.5):
-            """
-            ids_before: (B, T, 3)  -> use for first K steps (warped/source-like)
-            ids_after:  (B, T, 3)  -> use for remaining steps (original/destination)
-            K_frac: fraction of total steps to use ids_before; e.g., 0.4~0.6
-            """
             def cb(step_idx: int, num_steps: int, current_img_ids: torch.Tensor):
                 K = max(1, int(K_frac * num_steps))
                 return ids_before if step_idx < K else ids_after
             return cb
 
         rope_cb = make_hardswitch_rope_callback(ids_srcpush, ids_orig, K_frac=0.5)
-
 
         timesteps = get_schedule(opts.num_steps, inp["img"].shape[1], shift=(name != "flux-schnell"))
 
